@@ -1,0 +1,22 @@
+{
+  "workload_name": "procurement-and-ma-clause-stream",
+  "rulebook_upgrade": {
+    "initial_version": "rb-2026.1",
+    "upgraded_version": "rb-2026.2",
+    "upgraded_max_cap_ratio": 0.5
+  },
+  "contracts": [
+    {
+      "docket_id": "DKT-PROC-2026-001",
+      "contract_title": "半导体设备年度采购主协议 / Master Semiconductor Supply Agreement",
+      "counterparty": "华东微电子科技有限公司",
+      "stream_text": "# 商业采购主协议\n[[CLAUSE id=\"C-01\" type=\"definition\"]]第1条 定义：本协议所称“设备交付验收单”指双方签署确认的书面文件，引用标记如 \\[\\[ANNEX-A\\]\\] 保持字面形式。[[/CLAUSE]]\n[[CLAUSE id=\"C-02\" type=\"notice\"]]第2条 通知：所有书面通知应发送至注册地址 [Section 2.1](notice) 并抄送法务部。[[/CLAUSE]]\n[[CLAUSE id=\"C-03\" type=\"liability_cap\"]]第8条 责任上限：在任何情况下，卖方依据本协议承担的累计赔偿上限不超过合同总额的100%（aggregate liability cap 100% of contract value），且不承担间接损失或利润损失（excludes consequential damages）。[[RISK level=\"medium\" category=\"cap\" note=\"Standard cap [100%]] check\"]]需核对分期付款基数。[[/RISK]][[/CLAUSE]]\n[[CLAUSE id=\"C-04\" type=\"indemnity\"]]第11条 知识产权与违约赔偿：如因交付标的侵权或延迟交付，卖方须承担无限连带责任与全额赔偿（unlimited liability and full indemnity），包含一切间接损失（including consequential damages）。[[RISK level=\"high\" category=\"indemnity\"]]与第8条责任上限存在直接冲突。[[/RISK]][[/CLAUSE]]\n"
+    },
+    {
+      "docket_id": "DKT-MA-2026-002",
+      "contract_title": "跨境股权收购协议 / Cross-Border Share Purchase Agreement",
+      "counterparty": "Pacific Holdings Ltd.",
+      "stream_text": "# Share Purchase Agreement\n[[CLAUSE id=\"M-01\" type=\"governing_law\"]]Section 1.1 Governing Law: This Agreement shall be governed by Singapore law.[[/CLAUSE]]\n[[CLAUSE id=\"M-02\" type=\"liability_cap\"]]Section 9.2 Cap on Claims: Seller total aggregate liability shall not exceed 80% of the Purchase Price.[[/CLAUSE]]\n[[CLAUSE id=\"M-03\" type=\"warranty\"]]Section 9.5 Tax Indemnity Cap: Notwithstanding Section 9.2, Seller liability cap for tax claims shall be capped at 25% of the Purchase Price.[[/CLAUSE]]\n"
+    }
+  ]
+}

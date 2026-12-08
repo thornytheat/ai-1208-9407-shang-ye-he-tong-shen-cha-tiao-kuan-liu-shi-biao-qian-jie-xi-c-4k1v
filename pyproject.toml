@@ -1,0 +1,18 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "contract-clause-stream"
+version = "0.1.0"
+description = "Streaming commercial contract clause markup parser and conflicting liability sentence isolator."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+contract-clause-stream = "contract_clause_stream.cli:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

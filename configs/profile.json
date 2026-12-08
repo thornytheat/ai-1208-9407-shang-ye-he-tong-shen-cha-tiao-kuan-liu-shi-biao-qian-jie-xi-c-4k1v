@@ -1,0 +1,36 @@
+{
+  "intake": {
+    "max_buffer_bytes": 65536,
+    "high_watermark_ratio": 0.8,
+    "low_watermark_ratio": 0.4,
+    "max_active_sessions": 128
+  },
+  "lexer": {
+    "max_tag_chars": 2048,
+    "max_attr_count": 16
+  },
+  "default_rulebook": {
+    "rulebook_version": "rb-2026.1",
+    "max_liability_cap_ratio": 1.0,
+    "cap_conflict_tolerance": 0.05,
+    "allow_uncapped_indemnity": false,
+    "allow_consequential_waiver_clash": false,
+    "max_nesting_depth": 4,
+    "early_emit_types": [
+      "definition",
+      "notice",
+      "governing_law",
+      "recital",
+      "schedule"
+    ]
+  },
+  "quarantine": {
+    "max_records_per_docket": 512,
+    "excerpt_max_chars": 160
+  },
+  "http": {
+    "host": "0.0.0.0",
+    "port": 8000,
+    "max_request_bytes": 1048576
+  }
+}
