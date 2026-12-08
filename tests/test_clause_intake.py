@@ -90,6 +90,24 @@ class TestClauseIntake(unittest.TestCase):
         with self.assertRaises(SessionClosedError):
             mgr.push_chunk("DKT-REC", b"more")
 
+    def test_idempotency_key_dedupes_concurrent_identical_chunk(self) -> None:
+        mgr = IntakeSessionManager(IntakeConfig(max_buffer_bytes=128))
+        mgr.open_session("DKT-IDEM", "rb-1")
+        sig1 = mgr.push_chunk("DKT-IDEM", b"same-shard", idempotency_key="shard-7")
+        self.assertEqual(sig1.buffered_bytes, len(b"same-shard"))
+        # Retrying the same shard with the same key is acknowledged but not enqueued.
+        sig2 = mgr.push_chunk("DKT-IDEM", b"same-shard", idempotency_key="shard-7")
+        self.assertEqual(sig2.buffered_bytes, len(b"same-shard"))
+        chunks, _ = mgr.drain_chunks("DKT-IDEM")
+        self.assertEqual(len(chunks), 1)
+        metrics = mgr.get_metrics("DKT-IDEM")
+        self.assertEqual(metrics.chunks_accepted, 1)
+        self.assertEqual(metrics.duplicate_chunks, 1)
+        # A distinct key with identical payload is a legitimate new chunk.
+        mgr.push_chunk("DKT-IDEM", b"same-shard", idempotency_key="shard-8")
+        chunks, _ = mgr.drain_chunks("DKT-IDEM")
+        self.assertEqual(len(chunks), 1)
+
     def test_unknown_session_and_rulebook_rebind(self) -> None:
         mgr = IntakeSessionManager()
         with self.assertRaises(SessionNotFoundError):

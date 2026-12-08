@@ -237,6 +237,25 @@ class FlaggedSpanIsolator:
                 key=lambda r: (r.char_start, r.byte_start, r.error_code.value, r.record_id),
             )
 
+    def remove_records(self, docket_id: str, record_ids: list[str]) -> int:
+        """Drop quarantine conclusions that have lapsed (e.g. after supersession)."""
+        if not record_ids:
+            return 0
+        wanted = set(record_ids)
+        with self._lock:
+            bucket = self._records.get(docket_id)
+            if not bucket:
+                return 0
+            before = len(bucket)
+            survivors = deque(item for item in bucket if item.record_id not in wanted)
+            removed = before - len(survivors)
+            if removed:
+                self._records[docket_id] = survivors
+                seen = self._seen_ids.get(docket_id)
+                if seen is not None:
+                    seen.difference_update(wanted)
+            return removed
+
     def stats(self, docket_id: str) -> dict[str, object]:
         with self._lock:
             records = list(self._records.get(docket_id, ()))

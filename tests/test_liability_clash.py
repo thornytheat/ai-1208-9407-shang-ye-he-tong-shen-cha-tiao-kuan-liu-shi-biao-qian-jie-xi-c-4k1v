@@ -81,19 +81,62 @@ class TestLiabilityClash(unittest.TestCase):
         self.assertIn(ClashKind.UNCAPPED_VS_CAPPED_CLASH, kinds)
         self.assertIn(ClashKind.CONSEQUENTIAL_DAMAGES_CLASH, kinds)
 
-    def test_conflicting_cap_ratios_between_two_clauses(self) -> None:
+    def test_different_scope_caps_do_not_raise_false_conflict(self) -> None:
         policy = RulebookPolicy(rulebook_version="rb-2026.1", max_liability_cap_ratio=1.0)
         arbiter = LiabilityClashArbiter("DKT-ARB", policy)
         d1 = arbiter.arbitrate(
-            _make_clause("C-1", "liability_cap", "Aggregate liability shall not exceed 80% of Purchase Price.", char_start=0)
+            _make_clause(
+                "C-1",
+                "liability_cap",
+                "Seller total aggregate liability shall not exceed 80% of Purchase Price.",
+                char_start=0,
+            )
         )
         self.assertEqual(d1.action, ArbitrationAction.COMMIT_CLEAN)
+        # A tax-claims sub-cap governs a different scope: it must NOT be reported
+        # as a contradiction against the aggregate cap.
         d2 = arbiter.arbitrate(
-            _make_clause("C-2", "warranty", "Tax indemnity cap shall be capped at 25% of Purchase Price.", char_start=100)
+            _make_clause(
+                "C-2",
+                "warranty",
+                "Tax indemnity cap shall be capped at 25% of Purchase Price.",
+                char_start=100,
+            )
+        )
+        self.assertEqual(d2.action, ArbitrationAction.COMMIT_CLEAN)
+        self.assertNotIn(
+            ClashKind.CAP_RATIO_CONTRADICTION,
+            {e.clash_kind for e in d2.evidences},
+        )
+
+    def test_conflicting_cap_ratios_within_same_scope_still_quarantined(self) -> None:
+        policy = RulebookPolicy(rulebook_version="rb-2026.1", max_liability_cap_ratio=1.0)
+        arbiter = LiabilityClashArbiter("DKT-ARB", policy)
+        arbiter.arbitrate(
+            _make_clause(
+                "C-1",
+                "liability_cap",
+                "Seller total aggregate liability shall not exceed 80% of Purchase Price.",
+                char_start=0,
+            )
+        )
+        d2 = arbiter.arbitrate(
+            _make_clause(
+                "C-2",
+                "liability_cap",
+                "In no event shall Seller total aggregate liability be limited to 25% of Purchase Price.",
+                char_start=100,
+            )
         )
         self.assertEqual(d2.action, ArbitrationAction.QUARANTINE_CLASH)
         kinds = {e.clash_kind for e in d2.evidences}
         self.assertIn(ClashKind.CAP_RATIO_CONTRADICTION, kinds)
+        # Evidence must locate the exact original sentence.
+        cap_evidence = next(e for e in d2.evidences if e.clash_kind == ClashKind.CAP_RATIO_CONTRADICTION)
+        self.assertIsNotNone(cap_evidence.sentence_text)
+        self.assertIn("25%", cap_evidence.sentence_text)
+        self.assertIsNotNone(cap_evidence.sentence_char_start)
+        self.assertEqual(cap_evidence.scope_label, "AGGREGATE")
 
     def test_cap_ceiling_violation_under_strict_rulebook(self) -> None:
         policy = RulebookPolicy(rulebook_version="rb-strict", max_liability_cap_ratio=0.5)

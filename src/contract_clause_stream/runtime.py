@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ from .markup_lexer.service import MarkupLexer
 from .review_fsm.contracts import FsmEventKind
 from .review_fsm.service import ReviewStateMachine
 from .span_stitcher.service import SpanStitcher
+from .supersession.service import SupersessionService
 
 
 @dataclass(frozen=True)
@@ -104,6 +106,7 @@ class ContractReviewPipeline:
         self._store = DocketStore(self._config.data_dir / "dockets.sqlite3")
         self._intake = IntakeSessionManager(self._config.intake)
         self._isolator = FlaggedSpanIsolator(self._config.quarantine)
+        self._supersessions = SupersessionService(self._store)
         self._contexts: dict[str, _DocketStreamContext] = {}
         try:
             self._store.get_active_rulebook()
@@ -121,6 +124,10 @@ class ContractReviewPipeline:
     @property
     def isolator(self) -> FlaggedSpanIsolator:
         return self._isolator
+
+    @property
+    def supersessions(self) -> SupersessionService:
+        return self._supersessions
 
     def close(self) -> None:
         with self._lock:
@@ -213,6 +220,7 @@ class ContractReviewPipeline:
         payload: bytes,
         *,
         eof: bool = False,
+        idempotency_key: str | None = None,
     ) -> dict[str, object]:
         with self._lock:
             header = self._store.get_docket(docket_id)
@@ -236,7 +244,15 @@ class ContractReviewPipeline:
                 )
                 self._contexts[docket_id] = ctx
 
-            signal = self._intake.push_chunk(docket_id, payload, eof=eof)
+            # Deterministic default key: identical retries of the same shard on
+            # the same docket collapse to a single ingestion even when the
+            # caller does not supply an explicit idempotency key.
+            effective_key = idempotency_key or self._derive_idempotency_key(
+                docket_id, payload, eof
+            )
+            signal = self._intake.push_chunk(
+                docket_id, payload, eof=eof, idempotency_key=effective_key
+            )
             envelopes, drain_signal = self._intake.drain_chunks(docket_id)
 
             new_clauses: list[dict[str, object]] = []
@@ -288,14 +304,46 @@ class ContractReviewPipeline:
                             self._store.record_quarantine(rec.to_storage_entry())
                             new_flagged.append(rec.to_dict())
                     elif event.kind == FsmEventKind.CLAUSE_COMPLETED and event.clause is not None:
+                        # Detect supplemental-agreement intent BEFORE arbitration so
+                        # retired prior clauses cannot trigger a false cross-clause
+                        # clash against the clause that replaces them.
+                        intent = self._supersessions.intent_for(
+                            event.clause.text,
+                            attributes=event.clause.attributes,
+                            clause_type=event.clause.clause_type,
+                        )
+                        supersession = None
+                        if intent.is_supplement:
+                            supersession = self._supersessions.apply(
+                                docket_id=docket_id,
+                                supplement_clause_id=event.clause.clause_id,
+                                supplement_uid=event.clause.clause_uid,
+                                intent=intent,
+                            )
+                            if supersession.superseded_uids:
+                                ctx.arbiter.retire_clause_uids(supersession.superseded_uids)
+                            if supersession.removed_quarantine_record_ids:
+                                self._isolator.remove_records(
+                                    docket_id,
+                                    list(supersession.removed_quarantine_record_ids),
+                                )
+                                new_flagged = [
+                                    item
+                                    for item in new_flagged
+                                    if item.get("record_id")
+                                    not in set(supersession.removed_quarantine_record_ids)
+                                ]
+
                         decision = ctx.arbiter.arbitrate(event.clause)
                         committed, _ = self._store.commit_clause(decision.clause)
-                        new_clauses.append(
-                            {
-                                "clause": committed.to_dict(),
-                                "arbitration": decision.to_dict(),
-                            }
-                        )
+                        entry: dict[str, object] = {
+                            "clause": committed.to_dict(),
+                            "arbitration": decision.to_dict(),
+                        }
+                        if supersession is not None:
+                            entry["supersession"] = supersession.to_dict()
+                        new_clauses.append(entry)
+
                         if decision.is_quarantined and decision.quarantine_code is not None:
                             rec, is_new = self._isolator.isolate(
                                 docket_id=docket_id,
@@ -308,6 +356,7 @@ class ContractReviewPipeline:
                                 excerpt=event.clause.text,
                                 detail={
                                     "clause_id": event.clause.clause_id,
+                                    "clause_uid": event.clause.clause_uid,
                                     "evidences": [e.to_dict() for e in decision.evidences],
                                 },
                             )
@@ -315,14 +364,20 @@ class ContractReviewPipeline:
                                 self._store.record_quarantine(rec.to_storage_entry())
                                 new_flagged.append(rec.to_dict())
 
-            next_status = DocketStatus.SEALED if eof else header.status
-            updated = self._store.advance_checkpoint(
-                docket_id,
-                expected_revision=header.revision,
-                last_byte_offset=ctx.stitcher.byte_offset,
-                last_char_offset=ctx.stitcher.char_offset,
-                status=next_status,
-            )
+            is_duplicate = len(envelopes) == 0
+            if is_duplicate:
+                # A retried shard must not advance the docket revision or mutate
+                # its state; return the current header unchanged.
+                updated = self._store.get_docket(docket_id)
+            else:
+                next_status = DocketStatus.SEALED if eof else header.status
+                updated = self._store.advance_checkpoint(
+                    docket_id,
+                    expected_revision=header.revision,
+                    last_byte_offset=ctx.stitcher.byte_offset,
+                    last_char_offset=ctx.stitcher.char_offset,
+                    status=next_status,
+                )
             return {
                 "docket": updated.to_dict(),
                 "backpressure_on_push": signal.to_dict(),
@@ -330,23 +385,43 @@ class ContractReviewPipeline:
                 "fsm": ctx.fsm.snapshot().to_dict(),
                 "new_clauses": new_clauses,
                 "new_flagged_spans": new_flagged,
+                "duplicate_chunk": is_duplicate,
+                "idempotency_key": effective_key,
             }
+
+    @staticmethod
+    def _derive_idempotency_key(docket_id: str, payload: bytes, eof: bool) -> str:
+        digest = hashlib.sha256(payload).hexdigest()
+        return f"{docket_id}:{int(eof)}:{digest}"
 
     def get_docket_clauses(self, docket_id: str) -> dict[str, object]:
         with self._lock:
             header = self._store.get_docket(docket_id)
             clauses = self._store.list_clauses(docket_id, include_quarantined=True)
             quarantined = self._store.list_quarantine_records(docket_id)
-            clean = [c.to_dict() for c in clauses if not c.quarantined]
-            isolated_clauses = [c.to_dict() for c in clauses if c.quarantined]
+            clean = [
+                c.to_dict()
+                for c in clauses
+                if not c.quarantined and c.superseded_by is None
+            ]
+            isolated_clauses = [
+                c.to_dict()
+                for c in clauses
+                if c.quarantined and c.superseded_by is None
+            ]
+            superseded_clauses = [
+                c.to_dict() for c in clauses if c.superseded_by is not None
+            ]
             return {
                 "docket": header.to_dict(),
                 "clean_clauses": clean,
                 "quarantined_clauses": isolated_clauses,
+                "superseded_clauses": superseded_clauses,
                 "flagged_spans": [q.to_dict() for q in quarantined],
                 "counts": {
                     "clean_clauses": len(clean),
                     "quarantined_clauses": len(isolated_clauses),
+                    "superseded_clauses": len(superseded_clauses),
                     "flagged_spans": len(quarantined),
                 },
             }

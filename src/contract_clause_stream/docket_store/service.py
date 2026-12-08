@@ -98,12 +98,20 @@ class DocketStore:
                     risk_annotations_json TEXT NOT NULL,
                     payload_digest TEXT NOT NULL,
                     quarantined INTEGER NOT NULL DEFAULT 0,
+                    cap_scopes_json TEXT NOT NULL DEFAULT '[]',
+                    tier_ratios_json TEXT NOT NULL DEFAULT '[]',
+                    is_tiered INTEGER NOT NULL DEFAULT 0,
+                    superseded_by TEXT,
+                    supersedes_clause_id TEXT,
                     committed_at TEXT NOT NULL,
                     FOREIGN KEY (docket_id) REFERENCES dockets(docket_id)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_clauses_docket
                     ON clauses (docket_id, char_start);
+
+                CREATE INDEX IF NOT EXISTS idx_clauses_clause_id
+                    ON clauses (docket_id, clause_id);
 
                 CREATE TABLE IF NOT EXISTS quarantine_records (
                     record_id TEXT PRIMARY KEY,
@@ -124,6 +132,27 @@ class DocketStore:
                     ON quarantine_records (docket_id, char_start);
                 """
             )
+            self._migrate_clause_columns()
+
+    def _migrate_clause_columns(self) -> None:
+        """Idempotent additive migration for databases created before scope/tier/supersession."""
+        existing = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(clauses)").fetchall()
+        }
+        additions = {
+            "cap_scopes_json": "TEXT NOT NULL DEFAULT '[]'",
+            "tier_ratios_json": "TEXT NOT NULL DEFAULT '[]'",
+            "is_tiered": "INTEGER NOT NULL DEFAULT 0",
+            "superseded_by": "TEXT",
+            "supersedes_clause_id": "TEXT",
+        }
+        for column, decl in additions.items():
+            if column not in existing:
+                self._conn.execute(f"ALTER TABLE clauses ADD COLUMN {column} {decl}")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clauses_clause_id ON clauses (docket_id, clause_id)"
+        )
 
     def journal_mode(self) -> str:
         with self._lock:
@@ -328,8 +357,9 @@ class DocketStore:
                         rulebook_version, char_start, char_end, byte_start, byte_end,
                         decision, cap_ratio, uncapped_indemnity, excludes_consequential,
                         includes_consequential, text, risk_annotations_json,
-                        payload_digest, quarantined, committed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        payload_digest, quarantined, cap_scopes_json, tier_ratios_json,
+                        is_tiered, superseded_by, supersedes_clause_id, committed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         clause.clause_uid,
@@ -351,6 +381,11 @@ class DocketStore:
                         json.dumps(list(clause.risk_annotations), ensure_ascii=False),
                         digest,
                         1 if clause.quarantined else 0,
+                        json.dumps(list(clause.cap_scopes)),
+                        json.dumps(list(clause.tier_ratios)),
+                        1 if clause.is_tiered else 0,
+                        clause.superseded_by,
+                        clause.supersedes_clause_id,
                         now,
                     ),
                 )
@@ -488,6 +523,99 @@ class DocketStore:
             ).fetchall()
             return [self._row_to_clause(row) for row in rows]
 
+    def find_active_clauses_by_clause_id(
+        self,
+        docket_id: str,
+        clause_id: str,
+    ) -> list[CommittedClause]:
+        """Return non-superseded clauses sharing a logical clause id.
+
+        Quarantined clauses are intentionally included: a supplemental
+        agreement must be able to retire an earlier clause whose conclusion is
+        currently under quarantine so the lapsed conclusion leaves the docket.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM clauses
+                WHERE docket_id = ? AND clause_id = ?
+                  AND superseded_by IS NULL
+                ORDER BY char_start ASC
+                """,
+                (docket_id, clause_id),
+            ).fetchall()
+            return [self._row_to_clause(row) for row in rows]
+
+    def supersede_clauses(
+        self,
+        docket_id: str,
+        clause_uids: list[str],
+        *,
+        superseded_by: str,
+        new_decision: str = "SUPERSEDED",
+    ) -> int:
+        """Mark prior clauses superseded so the docket no longer exposes their conclusions."""
+        if not clause_uids:
+            return 0
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                placeholders = ",".join("?" for _ in clause_uids)
+                cur = self._conn.execute(
+                    f"""
+                    UPDATE clauses
+                    SET superseded_by = ?, decision = ?, quarantined = 1
+                    WHERE docket_id = ? AND clause_uid IN ({placeholders})
+                    """,
+                    [superseded_by, new_decision, docket_id, *clause_uids],
+                )
+                self._conn.execute("COMMIT")
+                return cur.rowcount
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def list_quarantine_records_for_clauses(
+        self,
+        docket_id: str,
+        clause_uids: list[str],
+    ) -> list[QuarantineEntry]:
+        if not clause_uids:
+            return []
+        wanted = set(clause_uids)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM quarantine_records WHERE docket_id = ? ORDER BY char_start ASC",
+                (docket_id,),
+            ).fetchall()
+            matched: list[QuarantineEntry] = []
+            for row in rows:
+                try:
+                    detail = json.loads(str(row["detail_json"]))
+                except (ValueError, TypeError):
+                    continue
+                linked = detail.get("clause_uid")
+                if linked in wanted:
+                    matched.append(self._row_to_quarantine(row))
+            return matched
+
+    def delete_quarantine_records(self, record_ids: list[str]) -> int:
+        if not record_ids:
+            return 0
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                placeholders = ",".join("?" for _ in record_ids)
+                cur = self._conn.execute(
+                    f"DELETE FROM quarantine_records WHERE record_id IN ({placeholders})",
+                    record_ids,
+                )
+                self._conn.execute("COMMIT")
+                return cur.rowcount
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
     @staticmethod
     def _row_to_rulebook(row: sqlite3.Row) -> RulebookPolicy:
         return RulebookPolicy(
@@ -517,6 +645,15 @@ class DocketStore:
 
     @staticmethod
     def _row_to_clause(row: sqlite3.Row) -> CommittedClause:
+        def _json_list(column: str) -> list:
+            try:
+                raw = row[column]
+            except (IndexError, KeyError):
+                return []
+            if raw is None:
+                return []
+            return list(json.loads(str(raw)))
+
         return CommittedClause(
             clause_uid=str(row["clause_uid"]),
             docket_id=str(row["docket_id"]),
@@ -536,6 +673,15 @@ class DocketStore:
             text=str(row["text"]),
             risk_annotations=tuple(json.loads(str(row["risk_annotations_json"]))),
             quarantined=bool(row["quarantined"]),
+            cap_scopes=tuple(_json_list("cap_scopes_json")),
+            tier_ratios=tuple(float(x) for x in _json_list("tier_ratios_json")),
+            is_tiered=bool(row["is_tiered"]) if "is_tiered" in row.keys() else False,
+            superseded_by=row["superseded_by"] if "superseded_by" in row.keys() else None,
+            supersedes_clause_id=(
+                row["supersedes_clause_id"]
+                if "supersedes_clause_id" in row.keys()
+                else None
+            ),
         )
 
     @staticmethod

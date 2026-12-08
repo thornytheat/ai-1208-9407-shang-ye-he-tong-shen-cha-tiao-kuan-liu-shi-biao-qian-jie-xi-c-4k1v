@@ -24,7 +24,7 @@ ROUTE_DIRECTORY = [
     {
         "method": "POST",
         "path": "/api/v1/dockets/<id>/feed",
-        "description": "Feed incremental UTF-8 or base64 contract stream chunk",
+        "description": "Feed incremental UTF-8 or base64 contract stream chunk (optional idempotency_key for shard retries)",
     },
     {
         "method": "GET",
@@ -157,7 +157,16 @@ class ContractReviewRequestHandler(BaseHTTPRequestHandler):
             raw = b""
 
         try:
-            result = self.server.pipeline.feed_chunk(docket_id, raw, eof=eof)
+            result = self.server.pipeline.feed_chunk(
+                docket_id,
+                raw,
+                eof=eof,
+                idempotency_key=(
+                    str(body["idempotency_key"]).strip()
+                    if body.get("idempotency_key")
+                    else None
+                ),
+            )
             self._send_json(HTTPStatus.OK, result)
         except DocketNotFoundError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})

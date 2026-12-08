@@ -118,6 +118,11 @@ class CommittedClause:
     text: str
     risk_annotations: tuple[dict[str, object], ...] = ()
     quarantined: bool = False
+    cap_scopes: tuple[str, ...] = ()
+    tier_ratios: tuple[float, ...] = ()
+    is_tiered: bool = False
+    superseded_by: str | None = None
+    supersedes_clause_id: str | None = None
 
     def payload_digest(self) -> str:
         canonical = json.dumps(
@@ -130,6 +135,10 @@ class CommittedClause:
                 "byte_start": self.byte_start,
                 "byte_end": self.byte_end,
                 "text": self.text,
+                "cap_scopes": list(self.cap_scopes),
+                "tier_ratios": list(self.tier_ratios),
+                "is_tiered": self.is_tiered,
+                "supersedes_clause_id": self.supersedes_clause_id,
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -156,6 +165,11 @@ class CommittedClause:
             "text": self.text,
             "risk_annotations": list(self.risk_annotations),
             "quarantined": self.quarantined,
+            "cap_scopes": list(self.cap_scopes),
+            "tier_ratios": list(self.tier_ratios),
+            "is_tiered": self.is_tiered,
+            "superseded_by": self.superseded_by,
+            "supersedes_clause_id": self.supersedes_clause_id,
         }
 
 

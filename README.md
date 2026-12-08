@@ -16,16 +16,18 @@ Every emitted clause, risk annotation, and quarantined anomaly preserves exact U
 
 ## Architecture
 
-The package is organized into eight physically isolated sub-packages under `src/contract_clause_stream/`:
+The package is organized into isolated sub-packages under `src/contract_clause_stream/`:
 
-1. `clause_intake` — Multi-contract stream session manager with bounded byte buffers and watermark backpressure metering.
+1. `clause_intake` — Multi-contract stream session manager with bounded byte buffers, watermark backpressure metering, and idempotency-key shard retry deduplication.
 2. `span_stitcher` — Incremental UTF-8 and BOM decoder tracking cumulative byte and character offsets across split multi-byte characters.
 3. `markup_lexer` — Streaming character-level tokenizer for clause/risk tags, escaped brackets, and quoted attributes.
 4. `review_fsm` — Nested clause review state machine tracking parent/child frames, nesting depth limits, and EOF truncation handling.
 5. `liability_clash` — Policy arbiter deciding early emission of clean informational clauses vs. full-clause buffering to detect mutually conflicting indemnity/liability-cap sentences.
-6. `flagged_spans` — Quarantine and resync ledger isolating unclosed tags, tag mismatches, liability clashes, and stale-rulebook clauses.
-7. `docket_store` — SQLite WAL persistence storing rulebook versions, optimistic-lock docket revisions, idempotent clause commits, and checkpoints.
-8. `fuzz_runner` — Chunk-split equivalence verifier, adversarial markup fuzzer, and latency/memory benchmarker.
+6. `liability_clash.cap_policy` — Pure scope-aware cap extraction: tiered liquidated-damages rungs, normalized scope labels (so differently-scoped caps never falsely conflict), and sentence-level evidence spans.
+7. `supersession` — Late supplemental-agreement detection and prior-clause replacement that retires old rows and purges lapsed quarantine conclusions.
+8. `flagged_spans` — Quarantine and resync ledger isolating unclosed tags, tag mismatches, liability clashes, and stale-rulebook clauses.
+9. `docket_store` — SQLite WAL persistence storing rulebook versions, optimistic-lock docket revisions, idempotent clause commits, supersession state, and checkpoints.
+10. `fuzz_runner` — Chunk-split equivalence verifier, adversarial markup fuzzer, and latency/memory benchmarker.
 
 ## Quick Start
 
@@ -59,7 +61,7 @@ curl -fsS http://127.0.0.1:18306/routes
 - `GET /healthz` — Service liveness and active rulebook summary.
 - `GET /routes` — Machine-readable endpoint directory.
 - `POST /api/v1/dockets` — Create a contract review docket bound to a rulebook version.
-- `POST /api/v1/dockets/<id>/feed` — Feed an incremental stream chunk (with optional `eof` flag).
-- `GET /api/v1/dockets/<id>/clauses` — Retrieve docket state, committed clauses, and quarantined spans.
+- `POST /api/v1/dockets/<id>/feed` — Feed an incremental stream chunk (with optional `eof` flag and `idempotency_key`; concurrent retries of the same shard are deduplicated and never double-commit or double-alert).
+- `GET /api/v1/dockets/<id>/clauses` — Retrieve docket state, committed clauses, superseded clauses, and quarantined spans.
 - `POST /api/v1/rulebooks` — Register and activate a new rulebook version with optional stale-clause quarantine sweep.
 - `POST /api/v1/dockets/<id>/recall` — Recall an active docket and quarantine its clauses.

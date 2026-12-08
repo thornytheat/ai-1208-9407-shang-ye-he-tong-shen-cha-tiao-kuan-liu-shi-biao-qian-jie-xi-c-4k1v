@@ -10,6 +10,18 @@ from .contracts import (
 UTF8_BOM = b"\xef\xbb\xbf"
 REPLACEMENT_CHAR = "\ufffd"
 
+# Precomputed expected UTF-8 sequence length per lead byte (0 means invalid).
+# Building this once avoids a 4-way comparison on every decoded character.
+_UTF8_LEAD_LEN = bytearray(256)
+for _b in range(0x00, 0x80):
+    _UTF8_LEAD_LEN[_b] = 1
+for _b in range(0xC2, 0xE0):
+    _UTF8_LEAD_LEN[_b] = 2
+for _b in range(0xE0, 0xF0):
+    _UTF8_LEAD_LEN[_b] = 3
+for _b in range(0xF0, 0xF5):
+    _UTF8_LEAD_LEN[_b] = 4
+
 
 class SpanStitcher:
     """Incremental UTF-8 and BOM decoder tracking exact byte and Unicode character offsets.
@@ -27,8 +39,10 @@ class SpanStitcher:
         self._char_offset = 0
         self._byte_offset = 0
         self._decode_errors = 0
-        self._line_number = 1
-        self._column_number = 1
+        # Line/column are derived lazily at checkpoint() time; we only remember
+        # the char offset of the most recent newline to avoid a branch per char.
+        self._last_newline_char_offset = -1
+        self._newline_count = 0
         self._eof_flushed = False
 
     @property
@@ -44,6 +58,7 @@ class SpanStitcher:
         return len(self._pending)
 
     def checkpoint(self) -> StitcherCheckpoint:
+        line_number, column_number = self._compute_line_column()
         return StitcherCheckpoint(
             total_chars=self._char_offset,
             total_bytes=self._byte_offset,
@@ -51,9 +66,16 @@ class SpanStitcher:
             bom_stripped=self._bom_stripped,
             pending_hex=self._pending.hex(),
             decode_errors=self._decode_errors,
-            line_number=self._line_number,
-            column_number=self._column_number,
+            line_number=line_number,
+            column_number=column_number,
         )
+
+    def _compute_line_column(self) -> tuple[int, int]:
+        # Exact line/column derived from the offset of the most recent newline,
+        # avoiding per-character bookkeeping on the hot streaming path.
+        line_number = self._newline_count + 1
+        column_number = self._char_offset - self._last_newline_char_offset
+        return line_number, column_number
 
     def feed(self, chunk: bytes, *, eof: bool = False) -> DecodedChunk:
         if not isinstance(chunk, (bytes, bytearray)):
@@ -95,7 +117,7 @@ class SpanStitcher:
 
         while idx < length:
             lead = buf[idx]
-            expected = self._expected_utf8_len(lead)
+            expected = _UTF8_LEAD_LEN[lead]
             if expected == 0:
                 bad_byte = buf[idx : idx + 1]
                 self._record_invalid(bad_byte, "invalid UTF-8 lead byte", chars, issues)
@@ -175,10 +197,8 @@ class SpanStitcher:
         self._char_offset += 1
         self._byte_offset += byte_len
         if ch == "\n":
-            self._line_number += 1
-            self._column_number = 1
-        else:
-            self._column_number += 1
+            self._newline_count += 1
+            self._last_newline_char_offset = self._char_offset - 1
 
     def _record_invalid(
         self,
@@ -204,15 +224,7 @@ class SpanStitcher:
 
     @staticmethod
     def _expected_utf8_len(lead: int) -> int:
-        if lead <= 0x7F:
-            return 1
-        if 0xC2 <= lead <= 0xDF:
-            return 2
-        if 0xE0 <= lead <= 0xEF:
-            return 3
-        if 0xF0 <= lead <= 0xF4:
-            return 4
-        return 0
+        return _UTF8_LEAD_LEN[lead]
 
     @classmethod
     def _is_valid_utf8_prefix(cls, data: bytes) -> bool:

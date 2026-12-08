@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 
 
@@ -34,7 +34,7 @@ class LexerConfig:
             raise ValueError("max_attr_count must be >= 1")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LexToken:
     kind: TokenKind
     char_start: int

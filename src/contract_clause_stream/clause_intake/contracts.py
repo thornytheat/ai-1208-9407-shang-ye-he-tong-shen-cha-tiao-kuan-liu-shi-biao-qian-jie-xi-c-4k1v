@@ -104,6 +104,7 @@ class SessionMetrics:
     total_bytes_drained: int
     chunks_accepted: int
     chunks_rejected: int
+    duplicate_chunks: int
     backpressure_events: int
     eof_received: bool
 
@@ -119,6 +120,7 @@ class SessionMetrics:
             "total_bytes_drained": self.total_bytes_drained,
             "chunks_accepted": self.chunks_accepted,
             "chunks_rejected": self.chunks_rejected,
+            "duplicate_chunks": self.duplicate_chunks,
             "backpressure_events": self.backpressure_events,
             "eof_received": self.eof_received,
         }

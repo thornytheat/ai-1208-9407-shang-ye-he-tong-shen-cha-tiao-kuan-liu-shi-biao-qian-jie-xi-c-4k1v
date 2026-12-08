@@ -5,6 +5,14 @@ import re
 from ..docket_store.contracts import CommittedClause, RulebookPolicy
 from ..flagged_spans.contracts import QuarantineErrorCode
 from ..review_fsm.contracts import ClauseRecord
+from .cap_policy import (
+    SCOPE_UNKNOWN,
+    CapAnalysis,
+    CapMention,
+    extract_cap_analysis,
+    normalize_explicit_scope,
+    tier_ceiling_breaches,
+)
 from .contracts import (
     ArbitrationAction,
     ArbitrationDecision,
@@ -79,6 +87,16 @@ class LiabilityClashArbiter:
         self._policy = policy
         self._active_rulebook_version = policy.rulebook_version
         self._committed_liability: list[CommittedClause] = []
+        # Memoized scope analysis keyed by clause uid so each persisted prior is
+        # parsed at most once, turning cross-clause comparison into O(n).
+        self._mention_cache: dict[str, tuple[CapMention, ...]] = {}
+        # Scope-aware indexes keep cross-clause arbitration linear in the number
+        # of distinct scopes instead of quadratic in the number of clauses.
+        self._latest_cap_by_scope: dict[str, CommittedClause] = {}
+        self._any_capped_prior: CommittedClause | None = None
+        self._uncapped_prior: CommittedClause | None = None
+        self._excludes_consequential_prior: CommittedClause | None = None
+        self._includes_consequential_prior: CommittedClause | None = None
         if prior_clauses:
             for item in prior_clauses:
                 if not item.quarantined and (
@@ -88,6 +106,7 @@ class LiabilityClashArbiter:
                     or item.includes_consequential
                 ):
                     self._committed_liability.append(item)
+                    self._index_committed(item)
 
     @property
     def policy(self) -> RulebookPolicy:
@@ -101,6 +120,38 @@ class LiabilityClashArbiter:
         """Propagate newer rulebook version so stale clauses are quarantined instead of committed."""
         if active_version and active_version.strip():
             self._active_rulebook_version = active_version.strip()
+
+    def retire_clause_uids(self, superseded_uids: tuple[str, ...]) -> None:
+        """Drop superseded clauses from in-memory clash comparison state."""
+        retired = set(superseded_uids)
+        if not retired:
+            return
+        self._committed_liability = [
+            item for item in self._committed_liability if item.clause_uid not in retired
+        ]
+        for uid in retired:
+            self._mention_cache.pop(uid, None)
+        # Rebuild the lightweight indexes from the surviving clauses.
+        self._latest_cap_by_scope = {}
+        self._any_capped_prior = None
+        self._uncapped_prior = None
+        self._excludes_consequential_prior = None
+        self._includes_consequential_prior = None
+        for item in self._committed_liability:
+            self._index_committed(item)
+
+    def _index_committed(self, item: CommittedClause) -> None:
+        if item.uncapped_indemnity:
+            self._uncapped_prior = item
+        if item.cap_ratio is not None:
+            self._any_capped_prior = item
+        if item.excludes_consequential:
+            self._excludes_consequential_prior = item
+        if item.includes_consequential:
+            self._includes_consequential_prior = item
+        for mention in self._mentions_from_committed(item):
+            if mention.scope_label != SCOPE_UNKNOWN:
+                self._latest_cap_by_scope[mention.scope_label] = item
 
     def upgrade_policy(self, new_policy: RulebookPolicy) -> None:
         new_policy.validate()
@@ -131,9 +182,21 @@ class LiabilityClashArbiter:
         if uncapped:
             cues.append("uncapped_indemnity")
 
-        cap_ratio = self._extract_cap_ratio(combined)
+        attr_map = {key.lower(): value for key, value in clause.attributes}
+        explicit_scope = normalize_explicit_scope(attr_map.get("scope"))
+        cap_analysis = extract_cap_analysis(
+            clause.text,
+            explicit_scope=explicit_scope,
+            clause_type=clause.clause_type,
+        )
+        cap_ratio = cap_analysis.primary_ratio
         if cap_ratio is not None:
             cues.append(f"cap_ratio={cap_ratio:.4f}")
+            cues.extend(f"scope={scope}" for scope in cap_analysis.scopes)
+        if cap_analysis.is_tiered:
+            cues.append(
+                "tiered=" + ",".join(f"{ratio:.4f}" for ratio in cap_analysis.tier_ratios)
+            )
 
         excludes_conseq = any(pat.search(combined) for pat in _EXCLUDES_CONSEQUENTIAL_PATTERNS)
         if excludes_conseq:
@@ -166,6 +229,10 @@ class LiabilityClashArbiter:
             includes_consequential=includes_conseq,
             high_risk_count=high_risk_count,
             matched_cues=tuple(cues),
+            cap_scopes=cap_analysis.scopes,
+            tier_ratios=tuple(tier.ratio for tier in cap_analysis.tiers),
+            is_tiered=cap_analysis.is_tiered,
+            cap_analysis=cap_analysis,
         )
 
     def arbitrate(self, clause: ClauseRecord) -> ArbitrationDecision:
@@ -250,6 +317,7 @@ class LiabilityClashArbiter:
         )
         if profile.is_liability_bearing:
             self._committed_liability.append(committed)
+            self._index_committed(committed)
         return ArbitrationDecision(
             action=ArbitrationAction.COMMIT_CLEAN,
             clause=committed,
@@ -272,21 +340,41 @@ class LiabilityClashArbiter:
                     expected_rulebook_version=self._policy.rulebook_version,
                 )
             )
-        if profile.cap_ratio is not None:
-            ceiling = self._policy.max_liability_cap_ratio + self._policy.cap_conflict_tolerance
-            if profile.cap_ratio > ceiling:
-                out.append(
-                    ClashEvidence(
-                        clash_kind=ClashKind.CAP_CEILING_EXCEEDED,
-                        summary=(
-                            f"clause {clause.clause_id} cap_ratio={profile.cap_ratio:.2f} exceeds "
-                            f"rulebook ceiling={self._policy.max_liability_cap_ratio:.2f}"
-                        ),
-                        expected_rulebook_version=self._policy.rulebook_version,
-                        observed_cap_ratio=profile.cap_ratio,
-                        reference_cap_ratio=self._policy.max_liability_cap_ratio,
-                    )
+
+        analysis = self._require_analysis(profile)
+        if analysis is None:
+            return
+
+        # Check every cap mention/tier against the rulebook ceiling so an
+        # over-standard rung of a tiered ladder is never silently skipped.
+        breaches = tier_ceiling_breaches(
+            analysis,
+            ceiling_ratio=self._policy.max_liability_cap_ratio,
+            tolerance=self._policy.cap_conflict_tolerance,
+        )
+        for mention in breaches:
+            kind = (
+                ClashKind.TIER_CAP_CEILING_EXCEEDED
+                if mention.tier_label is not None
+                else ClashKind.CAP_CEILING_EXCEEDED
+            )
+            anchor = self._sentence_evidence(clause, mention)
+            out.append(
+                ClashEvidence(
+                    clash_kind=kind,
+                    summary=(
+                        f"clause {clause.clause_id} {mention.scope_label} cap_ratio={mention.ratio:.2f} "
+                        f"exceeds rulebook ceiling={self._policy.max_liability_cap_ratio:.2f}"
+                        + (f" (tier={mention.tier_label})" if mention.tier_label else "")
+                    ),
+                    expected_rulebook_version=self._policy.rulebook_version,
+                    observed_cap_ratio=mention.ratio,
+                    reference_cap_ratio=self._policy.max_liability_cap_ratio,
+                    scope_label=mention.scope_label,
+                    tier_label=mention.tier_label,
+                    **anchor,
                 )
+            )
 
     def _check_self_contradiction(
         self,
@@ -323,68 +411,189 @@ class LiabilityClashArbiter:
         profile: LiabilityProfile,
         out: list[ClashEvidence],
     ) -> None:
-        for prior in self._committed_liability:
-            if profile.uncapped_indemnity and prior.cap_ratio is not None:
-                out.append(
-                    ClashEvidence(
-                        clash_kind=ClashKind.UNCAPPED_VS_CAPPED_CLASH,
-                        summary=(
-                            f"clause {clause.clause_id} uncapped indemnity conflicts with "
-                            f"prior capped clause {prior.clause_id} (cap={prior.cap_ratio:.2f})"
-                        ),
-                        conflicting_clause_id=prior.clause_id,
-                        conflicting_char_start=prior.char_start,
-                        conflicting_char_end=prior.char_end,
-                        reference_cap_ratio=prior.cap_ratio,
-                    )
-                )
-            elif profile.cap_ratio is not None and prior.uncapped_indemnity:
-                out.append(
-                    ClashEvidence(
-                        clash_kind=ClashKind.UNCAPPED_VS_CAPPED_CLASH,
-                        summary=(
-                            f"clause {clause.clause_id} cap={profile.cap_ratio:.2f} conflicts with "
-                            f"prior uncapped clause {prior.clause_id}"
-                        ),
-                        conflicting_clause_id=prior.clause_id,
-                        conflicting_char_start=prior.char_start,
-                        conflicting_char_end=prior.char_end,
-                        observed_cap_ratio=profile.cap_ratio,
-                    )
-                )
-            elif profile.cap_ratio is not None and prior.cap_ratio is not None:
-                if abs(profile.cap_ratio - prior.cap_ratio) > self._policy.cap_conflict_tolerance:
-                    out.append(
-                        ClashEvidence(
-                            clash_kind=ClashKind.CAP_RATIO_CONTRADICTION,
-                            summary=(
-                                f"clause {clause.clause_id} cap={profile.cap_ratio:.2f} contradicts "
-                                f"prior clause {prior.clause_id} cap={prior.cap_ratio:.2f}"
-                            ),
-                            conflicting_clause_id=prior.clause_id,
-                            conflicting_char_start=prior.char_start,
-                            conflicting_char_end=prior.char_end,
-                            observed_cap_ratio=profile.cap_ratio,
-                            reference_cap_ratio=prior.cap_ratio,
-                        )
-                    )
+        analysis = self._require_analysis(profile)
+        current_mentions = analysis.mentions if analysis is not None else ()
 
-            if not self._policy.allow_consequential_waiver_clash:
-                if (profile.includes_consequential and prior.excludes_consequential) or (
-                    profile.excludes_consequential and prior.includes_consequential
-                ):
-                    out.append(
-                        ClashEvidence(
-                            clash_kind=ClashKind.CONSEQUENTIAL_DAMAGES_CLASH,
-                            summary=(
-                                f"clause {clause.clause_id} consequential damages term conflicts "
-                                f"with prior clause {prior.clause_id}"
-                            ),
-                            conflicting_clause_id=prior.clause_id,
-                            conflicting_char_start=prior.char_start,
-                            conflicting_char_end=prior.char_end,
-                        )
+        # Uncapped indemnity vs. any prior cap, and vice versa.
+        if profile.uncapped_indemnity and self._any_capped_prior is not None:
+            prior = self._any_capped_prior
+            anchor_mention = current_mentions[0] if current_mentions else None
+            anchor = self._sentence_evidence(clause, anchor_mention) if anchor_mention else {}
+            out.append(
+                ClashEvidence(
+                    clash_kind=ClashKind.UNCAPPED_VS_CAPPED_CLASH,
+                    summary=(
+                        f"clause {clause.clause_id} uncapped indemnity conflicts with "
+                        f"prior capped clause {prior.clause_id}"
+                    ),
+                    conflicting_clause_id=prior.clause_id,
+                    conflicting_char_start=prior.char_start,
+                    conflicting_char_end=prior.char_end,
+                    reference_cap_ratio=prior.cap_ratio,
+                    **anchor,
+                )
+            )
+        elif (current_mentions or profile.cap_ratio is not None) and self._uncapped_prior is not None:
+            prior = self._uncapped_prior
+            anchor_mention = current_mentions[0] if current_mentions else None
+            anchor = self._sentence_evidence(clause, anchor_mention) if anchor_mention else {}
+            out.append(
+                ClashEvidence(
+                    clash_kind=ClashKind.UNCAPPED_VS_CAPPED_CLASH,
+                    summary=(
+                        f"clause {clause.clause_id} capped liability conflicts with "
+                        f"prior uncapped clause {prior.clause_id}"
+                    ),
+                    conflicting_clause_id=prior.clause_id,
+                    conflicting_char_start=prior.char_start,
+                    conflicting_char_end=prior.char_end,
+                    observed_cap_ratio=profile.cap_ratio,
+                    **anchor,
+                )
+            )
+
+        self._check_scoped_cap_contradictions(clause, current_mentions, out)
+
+        if not self._policy.allow_consequential_waiver_clash:
+            prior_conseq: CommittedClause | None = None
+            if profile.includes_consequential:
+                prior_conseq = self._excludes_consequential_prior
+            elif profile.excludes_consequential:
+                prior_conseq = self._includes_consequential_prior
+            if prior_conseq is not None:
+                out.append(
+                    ClashEvidence(
+                        clash_kind=ClashKind.CONSEQUENTIAL_DAMAGES_CLASH,
+                        summary=(
+                            f"clause {clause.clause_id} consequential damages term conflicts "
+                            f"with prior clause {prior_conseq.clause_id}"
+                        ),
+                        conflicting_clause_id=prior_conseq.clause_id,
+                        conflicting_char_start=prior_conseq.char_start,
+                        conflicting_char_end=prior_conseq.char_end,
                     )
+                )
+
+    def _check_scoped_cap_contradictions(
+        self,
+        clause: ClauseRecord,
+        current_mentions: tuple[CapMention, ...],
+        out: list[ClashEvidence],
+    ) -> None:
+        tolerance = self._policy.cap_conflict_tolerance
+        for mention in current_mentions:
+            if mention.scope_label == SCOPE_UNKNOWN:
+                # Without a determinable scope we cannot assert a contradiction;
+                # this is the false-positive guard the legal review requires.
+                continue
+            prior = self._latest_cap_by_scope.get(mention.scope_label)
+            if prior is None:
+                continue
+            prior_mentions = self._mentions_from_committed(prior)
+            matching = [
+                candidate
+                for candidate in prior_mentions
+                if candidate.scope_label == mention.scope_label
+            ]
+            reference = matching[0].ratio if matching else (prior.cap_ratio or 0.0)
+            if abs(mention.ratio - reference) <= tolerance:
+                continue
+            anchor = self._sentence_evidence(clause, mention)
+            out.append(
+                ClashEvidence(
+                    clash_kind=ClashKind.CAP_RATIO_CONTRADICTION,
+                    summary=(
+                        f"clause {clause.clause_id} {mention.scope_label} cap={mention.ratio:.2f} "
+                        f"contradicts prior clause {prior.clause_id} same-scope cap={reference:.2f}"
+                    ),
+                    conflicting_clause_id=prior.clause_id,
+                    conflicting_char_start=prior.char_start,
+                    conflicting_char_end=prior.char_end,
+                    observed_cap_ratio=mention.ratio,
+                    reference_cap_ratio=reference,
+                    scope_label=mention.scope_label,
+                    tier_label=mention.tier_label,
+                    **anchor,
+                )
+            )
+
+    @staticmethod
+    def _require_analysis(profile: LiabilityProfile) -> CapAnalysis | None:
+        analysis = profile.cap_analysis
+        return analysis if isinstance(analysis, CapAnalysis) else None
+
+    def _mentions_from_committed(self, prior: CommittedClause) -> tuple[CapMention, ...]:
+        """Rebuild scope-tagged mentions from a persisted clause, at most once per uid."""
+        cached = self._mention_cache.get(prior.clause_uid)
+        if cached is not None:
+            return cached
+        mentions = self._build_prior_mentions(prior)
+        # Bound the memoization footprint on very large dockets.
+        if len(self._mention_cache) >= 2048:
+            self._mention_cache.clear()
+        self._mention_cache[prior.clause_uid] = mentions
+        return mentions
+
+    @staticmethod
+    def _build_prior_mentions(prior: CommittedClause) -> tuple[CapMention, ...]:
+        """Rebuild scope-tagged mentions from a persisted clause.
+
+        Prefer re-parsing the stored text (which preserves sentence offsets);
+        fall back to the persisted scope/ratio tuples for very old rows.
+        """
+        if getattr(prior, "cap_scopes", ()):
+            analysis = extract_cap_analysis(
+                prior.text,
+                clause_type=prior.clause_type,
+            )
+            if analysis.mentions:
+                return analysis.mentions
+            scopes = list(prior.cap_scopes or ())
+            ratios = list(prior.tier_ratios or ([prior.cap_ratio] if prior.cap_ratio is not None else []))
+            rebuilt: list[CapMention] = []
+            for idx, ratio in enumerate(ratios):
+                scope = scopes[idx] if idx < len(scopes) else SCOPE_UNKNOWN
+                rebuilt.append(
+                    CapMention(
+                        ratio=float(ratio),
+                        scope_label=scope,
+                        char_start=0,
+                        char_end=0,
+                        sentence_start=0,
+                        sentence_end=len(prior.text),
+                        sentence_text=prior.text,
+                    )
+                )
+            return tuple(rebuilt)
+        return ()
+
+    @staticmethod
+    def _sentence_evidence(
+        clause: ClauseRecord,
+        mention: CapMention,
+    ) -> dict[str, object]:
+        """Map body-relative sentence offsets back to document-level coordinates."""
+        body_char_base = clause.body_char_start
+        sentence_char_start = body_char_base + mention.sentence_start
+        sentence_char_end = body_char_base + mention.sentence_end
+        # Byte offsets are computed from the original clause span when the body
+        # is ASCII-aligned; otherwise we conservatively anchor to clause bytes.
+        sentence_byte_start = clause.byte_start
+        sentence_byte_end = clause.byte_end
+        try:
+            prefix = clause.text[: mention.sentence_start].encode("utf-8")
+            full = clause.text[: mention.sentence_end].encode("utf-8")
+            sentence_byte_start = clause.byte_start + len(prefix)
+            sentence_byte_end = clause.byte_start + len(full)
+        except (UnicodeError, AttributeError):
+            pass
+        return {
+            "sentence_text": mention.sentence_text,
+            "sentence_char_start": sentence_char_start,
+            "sentence_char_end": sentence_char_end,
+            "sentence_byte_start": sentence_byte_start,
+            "sentence_byte_end": sentence_byte_end,
+        }
 
     @staticmethod
     def _extract_cap_ratio(text: str) -> float | None:
@@ -409,7 +618,14 @@ class LiabilityClashArbiter:
         *,
         decision: str,
         quarantined: bool,
+        supersedes_clause_id: str | None = None,
     ) -> CommittedClause:
+        analysis = self._require_analysis(profile)
+        tier_ratios = (
+            tuple(tier.ratio for tier in analysis.tiers)
+            if analysis is not None
+            else tuple(profile.tier_ratios)
+        )
         return CommittedClause(
             clause_uid=clause.clause_uid,
             docket_id=self._docket_id,
@@ -429,4 +645,8 @@ class LiabilityClashArbiter:
             text=clause.text,
             risk_annotations=risk_dicts,
             quarantined=quarantined,
+            cap_scopes=profile.cap_scopes,
+            tier_ratios=tier_ratios,
+            is_tiered=profile.is_tiered,
+            supersedes_clause_id=supersedes_clause_id,
         )

@@ -33,8 +33,10 @@ class _SessionState:
     next_seq: int = 1
     chunks_accepted: int = 0
     chunks_rejected: int = 0
+    duplicate_chunks: int = 0
     backpressure_events: int = 0
     eof_received: bool = False
+    seen_idempotency_keys: set = field(default_factory=set)
     created_at: float = field(default_factory=time.monotonic)
     updated_at: float = field(default_factory=time.monotonic)
 
@@ -89,12 +91,22 @@ class IntakeSessionManager:
         payload: bytes,
         *,
         eof: bool = False,
+        idempotency_key: str | None = None,
     ) -> BackpressureSignal:
         if not isinstance(payload, (bytes, bytearray)):
             raise TypeError("chunk payload must be bytes")
         raw = bytes(payload)
         with self._lock:
             state = self._require(docket_id)
+
+            # Concurrent identical-shard retry guard runs before any
+            # closed/EOF rejection so a retry of the final (EOF) shard is still
+            # acknowledged idempotently instead of surfacing a 409 to callers.
+            if idempotency_key is not None and idempotency_key in state.seen_idempotency_keys:
+                state.duplicate_chunks += 1
+                state.updated_at = time.monotonic()
+                return self._signal(state)
+
             if state.status in (SessionStatus.CLOSED, SessionStatus.RECALLED):
                 state.chunks_rejected += 1
                 raise SessionClosedError(
@@ -122,6 +134,8 @@ class IntakeSessionManager:
             )
             state.next_seq += 1
             state.queue.append(envelope)
+            if idempotency_key is not None:
+                state.seen_idempotency_keys.add(idempotency_key)
             state.buffered_bytes = projected
             if projected > state.peak_buffered_bytes:
                 state.peak_buffered_bytes = projected
@@ -256,6 +270,7 @@ class IntakeSessionManager:
             total_bytes_drained=state.total_bytes_drained,
             chunks_accepted=state.chunks_accepted,
             chunks_rejected=state.chunks_rejected,
+            duplicate_chunks=state.duplicate_chunks,
             backpressure_events=state.backpressure_events,
             eof_received=state.eof_received,
         )
